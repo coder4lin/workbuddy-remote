@@ -22,6 +22,7 @@ import {
   renderWorkBuddyNativeShimJs,
 } from "../web/workbuddy-native.mjs";
 import { createBridgeAccessAuth } from "./access-auth.mjs";
+import { createTerminalService } from "./terminal-service.mjs";
 import { loadBridgeUiConfig, loadConfig } from "../config.mjs";
 import {
   createWorkspaceFolder,
@@ -1366,6 +1367,75 @@ function attachWebSocketServer(server, runtime, auth) {
     maxPayload: BROWSER_WS_MAX_PAYLOAD_BYTES,
   });
   const modelSecretProtector = createModelSecretProtector();
+  const terminalService = createTerminalService({ logger, asarPath: WORKBUDDY_ASAR_PATH });
+  const terminalWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 1024 * 1024,
+  });
+
+  terminalWss.on("connection", (socket) => {
+    socket.on("close", () => {
+      terminalService.detachAllForSocket(socket);
+    });
+    socket.on("error", (error) => {
+      logger.warn("terminal.ws_error", "Terminal WebSocket reported an error", { error });
+    });
+    socket.on("message", async (raw) => {
+      let message = null;
+      try {
+        message = JSON.parse(raw.toString("utf8"));
+      } catch {
+        return;
+      }
+      const { id, action } = message || {};
+      try {
+        let result;
+        switch (action) {
+          case "create":
+            result = await terminalService.createSession(message.params || {});
+            break;
+          case "list":
+            result = terminalService.listSessions(message.params || {});
+            break;
+          case "close":
+            result = await terminalService.closeSession(String(message.sessionId || ""));
+            break;
+          case "rename":
+            result = await terminalService.renameSession(
+              String(message.sessionId || ""),
+              message.title,
+            );
+            break;
+          case "resize":
+            result = await terminalService.resizeSession(
+              String(message.sessionId || ""),
+              message.cols,
+              message.rows,
+            );
+            break;
+          case "attach":
+            result = terminalService.attachSession(String(message.sessionId || ""), socket);
+            break;
+          case "detach":
+            terminalService.detachSession(String(message.subscriptionId || ""));
+            result = { ok: true };
+            break;
+          case "input":
+            await terminalService.inputToSubscription(
+              String(message.subscriptionId || ""),
+              message.data,
+            );
+            result = { ok: true };
+            break;
+          default:
+            throw new Error(`Unknown terminal action: ${action}`);
+        }
+        socket.send(JSON.stringify({ id, ok: true, result }));
+      } catch (error) {
+        socket.send(JSON.stringify({ id, ok: false, error: String(error?.message || error) }));
+      }
+    });
+  });
 
   wss.on("connection", (socket) => {
     logger.info("websocket.connection", "Browser WebSocket connected", {
@@ -1652,12 +1722,20 @@ function attachWebSocketServer(server, runtime, auth) {
   server.on("upgrade", (req, socket, head) => {
     const requestUrl = new URL(req.url || "/", "http://bridge.local");
     const isDaemonSocket = requestUrl.pathname === "/bridge/daemon";
-    if (requestUrl.pathname !== "/bridge/ws" && !isDaemonSocket) {
+    const isTerminalSocket = requestUrl.pathname === "/bridge/terminal";
+    if (requestUrl.pathname !== "/bridge/ws" && !isDaemonSocket && !isTerminalSocket) {
       socket.destroy();
       return;
     }
 
     if (!auth.handleUpgrade(req, socket)) {
+      return;
+    }
+
+    if (isTerminalSocket) {
+      terminalWss.handleUpgrade(req, socket, head, (webSocket) => {
+        terminalWss.emit("connection", webSocket, req);
+      });
       return;
     }
 

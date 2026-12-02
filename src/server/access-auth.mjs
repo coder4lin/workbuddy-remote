@@ -272,9 +272,84 @@ function renderLoginPage({ locale, errorMessage = "", nextPath = "/agent-manager
         <input type="hidden" name="next" value="${escapeHtml(nextPath)}" />
         <label for="password">${escapeHtml(strings.passwordLabel)}</label>
         <input id="password" name="password" type="password" autocomplete="current-password" autofocus required />
-        <button type="submit">${escapeHtml(strings.continueLabel)}</button>
+        <button type="submit" id="login-submit">${escapeHtml(strings.continueLabel)}</button>
       </form>
     </main>
+    <script>
+    (function () {
+      var form = document.querySelector("form");
+      var input = document.getElementById("password");
+      var button = document.getElementById("login-submit");
+      var inFlight = false;
+      var nextPath = "/";
+      var hiddenNext = form.querySelector('input[name="next"]');
+      if (hiddenNext && hiddenNext.value && hiddenNext.value.charAt(0) === "/") {
+        nextPath = hiddenNext.value;
+      }
+      function showError(message) {
+        var existing = document.querySelector(".error");
+        if (existing) existing.remove();
+        var box = document.createElement("div");
+        box.className = "error";
+        box.style.marginTop = "14px";
+        box.textContent = message;
+        form.appendChild(box);
+      }
+      function doLogin() {
+        if (inFlight) return;
+        var password = input.value;
+        if (!password) {
+          input.focus();
+          return;
+        }
+        inFlight = true;
+        button.disabled = true;
+        fetch("${LOGIN_PATH}", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: "password=" + encodeURIComponent(password) + "&next=" + encodeURIComponent(nextPath),
+          redirect: "manual",
+          credentials: "same-origin"
+        }).then(function (response) {
+          // redirect:manual 下 3xx 会变成 opaqueredirect（type），登录成功
+          if (response.type === "opaqueredirect" || response.status === 303 || response.status === 302) {
+            window.location.replace(nextPath);
+            return;
+          }
+          inFlight = false;
+          button.disabled = false;
+          if (response.status === 429) {
+            showError("登录尝试过于频繁，请稍候重试。");
+          } else if (response.status === 401 || response.status === 400) {
+            showError("密码不正确，请重新输入。");
+          } else {
+            showError("登录失败（HTTP " + response.status + "），请重试。");
+          }
+          input.focus();
+          input.select();
+        }).catch(function () {
+          // fetch 失败（例如异常环境），回退为原生表单提交
+          inFlight = false;
+          form.submit();
+        });
+      }
+      form.addEventListener("submit", function (event) {
+        event.preventDefault();
+        doLogin();
+      });
+      // 部分内嵌浏览器里，用户手势触发的表单默认提交不可靠，这里直接绑按钮和回车
+      button.addEventListener("click", function (event) {
+        event.preventDefault();
+        doLogin();
+      });
+      input.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          doLogin();
+        }
+      });
+    })();
+    </script>
   </body>
 </html>`;
 }

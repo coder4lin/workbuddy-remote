@@ -4488,6 +4488,156 @@ function renderWorkBuddyNativeShimJs({
     };
   }
 
+  // ===== 本地终端桥：补齐 window.__workbuddyDevtoolsTerminal（桌面端由 preload 注入）=====
+  // 桌面端 WebUI 通过这个全局对象管理本地终端（list/create/attach/input/poll...）。
+  // 远程网页里没有它，点开最近任务/新建终端就会提示「当前环境不支持本地终端」。
+  // 这里把它桥接到 bridge 的 /bridge/terminal WebSocket，由 bridge 在服务器上托管 PTY。
+  if (!globalThis.__workbuddyDevtoolsTerminal) {
+    const termPending = new Map();
+    const termEventBuffers = new Map();
+    const TERM_MAX_BUFFERED_EVENTS = 1000;
+    const TERM_MAX_BUFFERED_DATA = 2097152;
+    let termSocket = null;
+    let termSeq = 0;
+    let termQueue = [];
+    let termReconnectTimer = null;
+
+    const termConnect = () => {
+      if (termSocket) return termSocket;
+      const protocol = location.protocol === "https:" ? "wss://" : "ws://";
+      let ws;
+      try {
+        ws = new WebSocket(protocol + location.host + "/bridge/terminal");
+      } catch (error) {
+        console.warn("[workbuddy-remote] terminal socket create failed", error);
+        return null;
+      }
+      ws.onopen = () => {
+        while (termQueue.length > 0) {
+          try { ws.send(termQueue.shift()); } catch {}
+        }
+      };
+      ws.onmessage = (socketEvent) => {
+        let payload;
+        try { payload = JSON.parse(socketEvent.data); } catch { return; }
+        if (payload && payload.event === true) {
+          const buffer = termEventBuffers.get(payload.subscriptionId) ?? [];
+          let bufferedDataLength = 0;
+          for (const item of buffer) {
+            if (item.type === "data" && typeof item.data === "string") {
+              bufferedDataLength += item.data.length;
+            }
+          }
+          if (
+            buffer.length > TERM_MAX_BUFFERED_EVENTS ||
+            bufferedDataLength > TERM_MAX_BUFFERED_DATA
+          ) {
+            termEventBuffers.set(payload.subscriptionId, [{
+              subscriptionId: payload.subscriptionId,
+              type: "error",
+              message: "Terminal output exceeded the renderer buffer limit",
+            }]);
+            try {
+              termSend({ action: "detach", subscriptionId: payload.subscriptionId });
+            } catch {}
+            return;
+          }
+          buffer.push(payload);
+          termEventBuffers.set(payload.subscriptionId, buffer);
+          return;
+        }
+        const pendingCall = payload && termPending.get(payload.id);
+        if (!pendingCall) return;
+        termPending.delete(payload.id);
+        clearTimeout(pendingCall.timer);
+        if (payload.ok) pendingCall.resolve(payload.result);
+        else pendingCall.reject(new Error(payload.error || "terminal bridge call failed"));
+      };
+      ws.onclose = () => {
+        if (termSocket === ws) termSocket = null;
+        for (const [callId, pendingCall] of [...termPending.entries()]) {
+          termPending.delete(callId);
+          clearTimeout(pendingCall.timer);
+          pendingCall.reject(new Error("terminal bridge socket closed"));
+        }
+        if (termEventBuffers.size > 0 && !termReconnectTimer) {
+          termReconnectTimer = setTimeout(() => {
+            termReconnectTimer = null;
+            termConnect();
+          }, 1500);
+          termReconnectTimer.unref?.();
+        }
+      };
+      ws.onerror = () => {};
+      termSocket = ws;
+      return ws;
+    };
+
+    const termSend = (payload) => {
+      const ws = termSocket && termSocket.readyState === 1 ? termSocket : termConnect();
+      const raw = JSON.stringify(payload);
+      if (ws && ws.readyState === 1) {
+        try { ws.send(raw); } catch {}
+      } else {
+        termQueue.push(raw);
+        if (termQueue.length > 200) termQueue.shift();
+      }
+    };
+
+    const termCall = (payload, timeoutMs) => {
+      return new Promise((resolve, reject) => {
+        const callId = "t" + (++termSeq) + "-" + Date.now();
+        const timer = setTimeout(() => {
+          termPending.delete(callId);
+          reject(new Error("terminal bridge call timeout: " + payload.action));
+        }, timeoutMs || 15000);
+        termPending.set(callId, { resolve, reject, timer });
+        termSend({ ...payload, id: callId });
+      });
+    };
+
+    globalThis.__workbuddyDevtoolsTerminal = {
+      async create(options) {
+        return await termCall({ action: "create", params: options || {} });
+      },
+      async list(options) {
+        return await termCall({ action: "list", params: options || {} });
+      },
+      async close(sessionId) {
+        return await termCall({ action: "close", sessionId });
+      },
+      async rename(sessionId, title) {
+        return await termCall({ action: "rename", sessionId, title });
+      },
+      async attach(sessionId) {
+        const result = await termCall({ action: "attach", sessionId });
+        if (result && typeof result.subscriptionId === "string") {
+          termEventBuffers.set(result.subscriptionId, []);
+        }
+        return result;
+      },
+      poll(subscriptionId) {
+        const events = termEventBuffers.get(subscriptionId) ?? [];
+        if (events.some((item) => item.type === "closed" || item.type === "error")) {
+          termEventBuffers.delete(subscriptionId);
+        } else {
+          termEventBuffers.set(subscriptionId, []);
+        }
+        return { events };
+      },
+      async input(subscriptionId, data) {
+        await termCall({ action: "input", subscriptionId, data }, 8000);
+      },
+      async resize(sessionId, cols, rows) {
+        return await termCall({ action: "resize", sessionId, cols, rows }, 8000);
+      },
+      async detach(subscriptionId) {
+        termEventBuffers.delete(subscriptionId);
+        return await termCall({ action: "detach", subscriptionId }, 8000);
+      },
+    };
+  }
+
   // ===== Daemon transport forwarder: relay MessagePort frames over /bridge/daemon =====
   if (!globalThis.__workbuddyRemoteDaemonForwarderInstalled) {
     globalThis.__workbuddyRemoteDaemonForwarderInstalled = true;
