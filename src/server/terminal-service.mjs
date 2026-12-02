@@ -304,7 +304,8 @@ export function createTerminalService({ logger, asarPath } = {}) {
       {
         cols: terminal.cols,
         rows: terminal.rows,
-        data: terminal.replay.join(""),
+        // 与桌面端一致：回放数据也是 base64 编码（视图用 atob 解码）
+        data: Buffer.from(terminal.replay.join(""), "utf8").toString("base64"),
       },
     ];
     return { subscriptionId, initialReplay };
