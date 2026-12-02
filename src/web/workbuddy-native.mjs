@@ -97,6 +97,37 @@ function renderWorkBuddyNativeShimJs({
   const pending = new Map();
   const listeners = new Map();
   const incomingChunkedMessages = new Map();
+
+  // 调试日志：保留最近一批桥接请求/响应的摘要（通道名 + 截断的结果），
+  // 页面行为异常时在浏览器控制台查看 window.__workbuddyRemoteDebugLog。
+  const debugLog = [];
+  globalThis.__workbuddyRemoteDebugLog = debugLog;
+  const DEBUG_LOG_LIMIT = 600;
+  function debugPush(entry) {
+    debugLog.push({ at: Math.round(performance.now()), ...entry });
+    if (debugLog.length > DEBUG_LOG_LIMIT) debugLog.shift();
+  }
+  function debugBrief(value) {
+    try {
+      const text = typeof value === "string" ? value : JSON.stringify(value);
+      return text ? text.slice(0, 240) : String(value);
+    } catch {
+      return "[unserializable]";
+    }
+  }
+  function debugDescribe(payload, dir) {
+    // daemon 报文是 {kind, json:{type, channel, ...}}，桥接报文直接带 type/channel
+    const json = payload && payload.json && typeof payload.json === "object" ? payload.json : payload;
+    if (!json || typeof json !== "object") return null;
+    const isError = json.type === "error" || json.ok === false;
+    const brief =
+      dir === ">" || json.type === "event"
+        ? debugBrief(json.args)
+        : isError
+          ? debugBrief(json.error || json.message || json)
+          : debugBrief("result" in json ? json.result : json);
+    return { dir, kind: payload.kind, type: json.type, channel: json.channel || json.method || "", isError, brief };
+  }
   let outgoingChunkSeq = 0;
   const wsChunkChars = 4 * 1024 * 1024;
   const remoteHistoryPageMessages = 120;
@@ -3968,8 +3999,10 @@ function renderWorkBuddyNativeShimJs({
       const entry = pending.get(message.id);
       pending.delete(message.id);
       if (message.ok === false) {
+        debugPush({ dir: "<", type: entry.type, channel: entry.channel, isError: true, brief: debugBrief(message.error) });
         entry.reject(new Error(message.error || "WorkBuddy bridge request failed"));
       } else {
+        debugPush({ dir: "<", type: entry.type, channel: entry.channel, isError: false, brief: debugBrief(message.result) });
         entry.resolve(decodeTransport(message.result));
       }
       return;
@@ -3991,10 +4024,15 @@ function renderWorkBuddyNativeShimJs({
     }
 
     if (message.type === "wb-event-all") {
-      const bridgeCallback = globalThis.__wbEventBridgeCallback;
-      if (typeof bridgeCallback === "function") {
+      // 与桌面 preload 一致：每个注册过的回调都收到事件（支持多个 SDK 实例）
+      const callbacks = new Set(wbEventBridgeCallbacks);
+      const latest = globalThis.__wbEventBridgeCallback;
+      if (typeof latest === "function") callbacks.add(latest);
+      if (callbacks.size === 0) return;
+      const decoded = decodeTransport(message.args && message.args[0]);
+      for (const callback of callbacks) {
         try {
-          bridgeCallback(message.event, decodeTransport(message.args && message.args[0]));
+          callback(message.event, decoded);
         } catch (error) {
           console.error("[workbuddy-remote] wb event bridge callback failed", error);
         }
@@ -4180,8 +4218,9 @@ function renderWorkBuddyNativeShimJs({
     await connect();
     const id = ++requestId;
     const message = { ...payload, id };
+    debugPush({ dir: ">", type: payload.type, channel: payload.channel || payload.method || "", isError: false, brief: debugBrief(payload.args) });
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      pending.set(id, { resolve, reject, type: payload.type, channel: payload.channel || payload.method || "" });
       try {
         sendRawBridgeMessage(JSON.stringify(message));
       } catch (error) {
@@ -4673,7 +4712,10 @@ function renderWorkBuddyNativeShimJs({
       };
       socket.onmessage = (socketEvent) => {
         try {
-          port.postMessage(JSON.parse(socketEvent.data));
+          const frame = JSON.parse(socketEvent.data);
+          const described = debugDescribe(frame, "daemon<");
+          if (described) debugPush(described);
+          port.postMessage(frame);
         } catch {}
       };
       socket.onclose = () => {
@@ -4696,6 +4738,10 @@ function renderWorkBuddyNativeShimJs({
           console.error("[workbuddy-remote] daemon frame serialize failed", error);
           return;
         }
+        try {
+          const described = debugDescribe(JSON.parse(raw), "daemon>");
+          if (described) debugPush(described);
+        } catch {}
         if (socketOpen) {
           try {
             socket.send(raw);
@@ -4710,19 +4756,95 @@ function renderWorkBuddyNativeShimJs({
 
   // ===== Desktop preload IPC surface (__wbInvoke / __wbOn) tunneled to the real WorkBuddy window =====
   const wbEventListeners = new Map();
-  globalThis.__wbInvoke = async (channel, context, ...args) =>
-    request({
+
+  // 5.11.6 起，会话相关方法在渲染层按 (conversationId, options, ...) 调用，
+  // 而桌面 preload 的 bridgeAuto 包装会把它合并成单个 { conversationId, ...options } 请求。
+  // 远程 shim 没有那层包装，直接透传会让 daemon 把 conversationId 字符串当成参数对象解构，
+  // 于是 sendPrompt / rename / cancel 等全部报 "e is not iterable" 而静默失败。
+  const CONVERSATION_BRIDGE_METHODS = new Set([
+    "sendPrompt",
+    "runPrompt",
+    "clear",
+    "compact",
+    "requests",
+    "requestEntries",
+    "getBackgroundTerminals",
+    "userPrompts",
+    "userPromptsPage",
+    "loadHistoryUntil",
+    "inputHistory",
+    "updateEstimatedCost",
+    "loadToolDetail",
+    "searchFiles",
+    "cancel",
+    "cancelByUser",
+    "hasActiveConnection",
+    "cancelBackgroundTask",
+    "getCapacityQueueState",
+    "cancelCapacityQueue",
+    "resend",
+    "rewind",
+    "checkpointRead",
+    "getPendingInfo",
+    "getCloudServiceConfirmation",
+    "getPluginRecommendation",
+    "rename",
+    "moveToSpace",
+    "saveToSpace",
+    "refreshContextUsage",
+    "resolvePending",
+    "rejectPending",
+    "log",
+    "markExcludeLaunchSpecServers",
+    "queueItems",
+    "queueItemNow",
+    "queueRemove",
+    "queueReorder",
+    "queueClear",
+    "updateDraft",
+    "ensureRuntime",
+    "releaseRuntimeHold",
+    "preload",
+  ]);
+
+  function normalizeConversationBridgeArgs(channel, args) {
+    const text = String(channel || "");
+    if (!text.startsWith("wb:conversations:")) return args;
+    const method = text.slice("wb:conversations:".length);
+    if (!CONVERSATION_BRIDGE_METHODS.has(method)) return args;
+    if (!Array.isArray(args) || args.length === 0) return args;
+    const [first, second, ...rest] = args;
+    // 已经是合并后的单对象形式：{ conversationId, ... }，原样透传
+    if (first && typeof first === "object" && !Array.isArray(first)) return args;
+    if (typeof first !== "string") return args;
+    const options = second && typeof second === "object" && !Array.isArray(second) ? second : {};
+    return [{ conversationId: first, ...options }, ...rest];
+  }
+
+  globalThis.__wbInvoke = async (channel, context, ...args) => {
+    const normalizedArgs = normalizeConversationBridgeArgs(channel, args);
+    return request({
       type: "wb-invoke",
       channel,
       context: context === undefined ? null : context,
-      args: await encodeValue(args),
+      args: await encodeValue(normalizedArgs),
     });
+  };
 
+  // ===== Desktop preload IPC surface (__wbInvoke / __wbOn) tunneled to the real WorkBuddy window =====
+  // 注意：桌面 preload 的 __wbEventBridge 每注册一次就加一个独立监听器（支持多订阅者），
+  // 而页面里可能先后创建多个 SDK 实例，因此这里必须维护回调集合，
+  // 只保留最后一个会让先注册（真正驱动 UI）的那个实例收不到任何事件。
+  const wbEventBridgeCallbacks = new Set();
   globalThis.__wbEventBridge = (callback) => {
+    wbEventBridgeCallbacks.add(callback);
+    // 兼容旧逻辑与调试用途：始终指向最近一次注册的回调
     globalThis.__wbEventBridgeCallback = callback;
     return () => {
+      wbEventBridgeCallbacks.delete(callback);
       if (globalThis.__wbEventBridgeCallback === callback) {
-        globalThis.__wbEventBridgeCallback = null;
+        const remaining = [...wbEventBridgeCallbacks];
+        globalThis.__wbEventBridgeCallback = remaining.length ? remaining[remaining.length - 1] : null;
       }
     };
   };
