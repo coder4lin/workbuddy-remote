@@ -1,6 +1,9 @@
 # WorkBuddy Remote New
 
 目前linux最高适配5.7.3的版本，注意用非root用户启动
+官方下载地址
+https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/workbuddy/saas/linux-x64-deb/WorkBuddy-linux-x64-deb-5.7.3.40038958-aa9f13d9.deb
+
 
 这是重构后的 WorkBuddy 远程桥接项目。由于官方前端已经完成重构，本项目也从原来较重的 relay/native 镜像方案，改成直接复用官方 WebUI 的形式：
 
