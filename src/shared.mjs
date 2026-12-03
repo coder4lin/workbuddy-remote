@@ -50,6 +50,11 @@ function readConfigPositiveNumber(key, fallback) {
   return fallback;
 }
 
+function readConfigString(key, fallback) {
+  const value = readConfigRaw()?.[key];
+  return typeof value === "string" && value.trim() ? value.trim() : fallback;
+}
+
 const DEFAULTS = {
   cdpHost: "127.0.0.1",
   cdpPort: 9333,
@@ -68,6 +73,9 @@ const DEFAULTS = {
   reconnectIntervalMs: readConfigPositiveNumber("reconnectIntervalMs", 10000),
   reconnectProbeIntervalMs: readConfigPositiveNumber("reconnectProbeIntervalMs", 60000),
   reconnectTargetTimeoutMs: readConfigPositiveNumber("reconnectTargetTimeoutMs", 5000),
+  // 自签 HTTPS：证书与私钥同时给出才启用（同一端口改用 TLS 提供服务）
+  httpsCertPath: readConfigString("httpsCertPath", process.env.WORKBUDDY_REMOTE_HTTPS_CERT || ""),
+  httpsKeyPath: readConfigString("httpsKeyPath", process.env.WORKBUDDY_REMOTE_HTTPS_KEY || ""),
 };
 
 // 桌面窗口自绘标题栏（含最小化/最大化/关闭）默认必须保留，
@@ -134,6 +142,14 @@ function parseArgs(argv) {
         break;
       case "--log-path":
         options.logPath = next || "";
+        i += 1;
+        break;
+      case "--https-cert":
+        options.httpsCertPath = next || "";
+        i += 1;
+        break;
+      case "--https-key":
+        options.httpsKeyPath = next || "";
         i += 1;
         break;
       default:
@@ -268,7 +284,7 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function getLanUrls(port) {
+function getLanUrls(port, scheme = "http") {
   const urls = [];
   const seen = new Set();
   for (const entries of Object.values(os.networkInterfaces())) {
@@ -276,7 +292,7 @@ function getLanUrls(port) {
       if (entry.family !== "IPv4" || entry.internal) {
         continue;
       }
-      const url = `http://${entry.address}:${port}/agent-manager/`;
+      const url = `${scheme}://${entry.address}:${port}/agent-manager/`;
       if (!seen.has(url)) {
         seen.add(url);
         urls.push(url);

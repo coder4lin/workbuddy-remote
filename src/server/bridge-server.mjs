@@ -1,7 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
-import { createReadStream } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 
@@ -1053,19 +1053,45 @@ function isLoopbackHost(host) {
   return value === "127.0.0.1" || value === "::1" || value === "localhost";
 }
 
+// 启用 TLS 时所有对外 URL 都要换成 https，否则浏览器会用明文访问 TLS 端口。
+function resolveScheme(options) {
+  return options.httpsEnabled ? "https" : "http";
+}
+
 function getAccessUrls(options) {
+  const scheme = resolveScheme(options);
   if (isLoopbackHost(options.listenHost)) {
-    return [`http://127.0.0.1:${options.listenPort}/agent-manager/`];
+    return [`${scheme}://127.0.0.1:${options.listenPort}/agent-manager/`];
   }
 
   if (options.listenHost === "0.0.0.0" || options.listenHost === "::") {
     return [
-      `http://127.0.0.1:${options.listenPort}/agent-manager/`,
-      ...getLanUrls(options.listenPort),
+      `${scheme}://127.0.0.1:${options.listenPort}/agent-manager/`,
+      ...getLanUrls(options.listenPort, scheme),
     ];
   }
 
-  return [`http://${options.listenHost}:${options.listenPort}/agent-manager/`];
+  return [`${scheme}://${options.listenHost}:${options.listenPort}/agent-manager/`];
+}
+
+function loadTlsOptions(options) {
+  const certPath = String(options.httpsCertPath || "").trim();
+  const keyPath = String(options.httpsKeyPath || "").trim();
+  if (!certPath && !keyPath) {
+    return null;
+  }
+  if (!certPath || !keyPath) {
+    throw new Error(
+      "HTTPS 需要同时提供证书和私钥：[--https-cert] 与 [--https-key]（或配置 httpsCertPath / httpsKeyPath）。"
+    );
+  }
+  if (!existsSync(certPath)) {
+    throw new Error(`HTTPS 证书文件不存在：${certPath}`);
+  }
+  if (!existsSync(keyPath)) {
+    throw new Error(`HTTPS 私钥文件不存在：${keyPath}`);
+  }
+  return { cert: readFileSync(certPath), key: readFileSync(keyPath) };
 }
 
 function createRequestHandler(runtime, auth) {
@@ -1313,6 +1339,55 @@ function createRequestHandler(runtime, auth) {
             cacheControl: REVALIDATED_STATIC_CACHE_CONTROL,
           }
         );
+        return;
+      }
+
+      // 内置扩展（资料库 / 团队 IM 等）在前端以模块联邦 remote 方式加载，
+      // 桌面端用 Electron 自定义协议 wb-extension://<id>/<path> 提供资源。
+      // 浏览器没有这个协议，shim 会把 URL 改写成这里，由桥接直接读 unpacked 目录。
+      if (requestUrl.pathname.startsWith("/extension-assets/")) {
+        const rest = decodeURIComponent(
+          requestUrl.pathname.slice("/extension-assets/".length)
+        );
+        const segments = rest.split("/").filter(Boolean);
+        const extensionId = segments.shift() || "";
+        const relativePath = segments.join("/");
+        const safeId = /^[A-Za-z0-9._-]+$/.test(extensionId);
+        const safePath =
+          relativePath &&
+          !relativePath.split("/").some((segment) => segment === ".." || segment === "");
+        if (!safeId || !safePath) {
+          json(res, 400, { error: "Invalid extension asset path" });
+          return;
+        }
+        const assetRoot = path.join(
+          path.dirname(WORKBUDDY_ASAR_PATH),
+          "app.asar.unpacked",
+          "resources",
+          "extensions"
+        );
+        const absolutePath = path.join(assetRoot, extensionId, relativePath);
+        const normalizedRoot = path.resolve(assetRoot) + path.sep;
+        if (!path.resolve(absolutePath).startsWith(normalizedRoot)) {
+          json(res, 400, { error: "Invalid extension asset path" });
+          return;
+        }
+        const info = statSync(absolutePath, { throwIfNoEntry: false });
+        if (!info || !info.isFile()) {
+          json(res, 404, { error: "Extension asset not found" });
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": contentTypeFor(relativePath),
+          "Content-Length": info.size,
+          "Cache-Control": REVALIDATED_STATIC_CACHE_CONTROL,
+          ETag: `"ext-${info.size}-${info.mtimeMs}"`,
+        });
+        if (req.method === "HEAD") {
+          res.end();
+          return;
+        }
+        await pipeline(createReadStream(absolutePath), res);
         return;
       }
 
@@ -1764,7 +1839,11 @@ async function startBridgeServer(runtime, options) {
     );
   }
 
-  const server = http.createServer(createRequestHandler(runtime, auth));
+  const tlsOptions = loadTlsOptions(options);
+  options.httpsEnabled = tlsOptions !== null;
+  const server = tlsOptions
+    ? https.createServer(tlsOptions, createRequestHandler(runtime, auth))
+    : http.createServer(createRequestHandler(runtime, auth));
   server.requestTimeout = 0;
   server.setTimeout(0);
   attachWebSocketServer(server, runtime, auth);
@@ -1787,10 +1866,16 @@ async function startBridgeServer(runtime, options) {
     cdpTarget: `ws://${options.cdpHost}:${options.cdpPort}`,
     listenHost: options.listenHost,
     listenPort: options.listenPort,
+    tls: options.httpsEnabled,
     workbuddyPid: options.workbuddyPid,
     logPath: options.logPath,
     asarPath: WORKBUDDY_ASAR_PATH,
   });
+  if (options.httpsEnabled) {
+    logger.info("bridge.tls", "Serving over HTTPS with self-signed certificate", {
+      certPath: options.httpsCertPath,
+    });
+  }
   if (auth.enabled) {
     logger.info("bridge.auth", "Password protection enabled");
   } else {

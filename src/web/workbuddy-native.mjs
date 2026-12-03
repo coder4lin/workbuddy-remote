@@ -693,6 +693,64 @@ function renderWorkBuddyNativeShimJs({
     );
   }
 
+  // 内置扩展（资料库 / 团队 IM / 全局搜索等）由模块联邦按
+  // wb-extension://<extensionId>/<path> 加载 remoteEntry，浏览器无法解析该协议。
+  // 这里改写成桥接的 /extension-assets/ 路由，由服务端直接读 unpacked 目录。
+  function rewriteExtensionUrlString(value) {
+    if (typeof value !== "string" || !value.startsWith("wb-extension://")) {
+      return value;
+    }
+    const rest = value.slice("wb-extension://".length);
+    const slashIndex = rest.indexOf("/");
+    if (slashIndex <= 0) {
+      return value;
+    }
+    const extensionId = rest.slice(0, slashIndex);
+    let assetPath = rest.slice(slashIndex + 1);
+    // 注意：这里在模板字符串内生成，避免使用带转义斜杠的正则
+    while (assetPath.startsWith("/")) {
+      assetPath = assetPath.slice(1);
+    }
+    if (!extensionId || !assetPath) {
+      return value;
+    }
+    return (
+      location.origin +
+      "/extension-assets/" +
+      encodeURIComponent(extensionId) +
+      "/" +
+      assetPath
+    );
+  }
+
+  function rewriteExtensionUrlsInValue(value, depth = 0) {
+    if (depth > 8) {
+      return value;
+    }
+    if (typeof value === "string") {
+      return rewriteExtensionUrlString(value);
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => rewriteExtensionUrlsInValue(item, depth + 1));
+    }
+    if (!value || typeof value !== "object") {
+      return value;
+    }
+    const result = {};
+    for (const [key, nestedValue] of Object.entries(value)) {
+      result[key] = rewriteExtensionUrlsInValue(nestedValue, depth + 1);
+    }
+    return result;
+  }
+
+  function shouldRewriteExtensionBuddyApiResult(method) {
+    return (
+      method === "wb:extensions:list" ||
+      method === "wb:extensions:get" ||
+      method === "extensions:list"
+    );
+  }
+
   function joinWindowsPath(parent, child) {
     const cleanParent = String(parent || "").replace(/[\\\\/]+$/g, "");
     const cleanChild = String(child || "").replace(/^[\\\\/]+/g, "");
@@ -4233,9 +4291,12 @@ function renderWorkBuddyNativeShimJs({
         args: await encodeValue(args),
         limit: method === "getSession" ? remoteHistoryPageMessages : undefined,
       });
-      return shouldRewriteLoopbackBuddyApiResult(method)
+      const rewritten = shouldRewriteLoopbackBuddyApiResult(method)
         ? rewriteLoopbackUrlsInValue(result)
         : result;
+      return shouldRewriteExtensionBuddyApiResult(method)
+        ? rewriteExtensionUrlsInValue(rewritten)
+        : rewritten;
     })();
 
     if (!inFlightKey) {
@@ -4710,13 +4771,18 @@ function renderWorkBuddyNativeShimJs({
 
   // ===== Desktop preload IPC surface (__wbInvoke / __wbOn) tunneled to the real WorkBuddy window =====
   const wbEventListeners = new Map();
-  globalThis.__wbInvoke = async (channel, context, ...args) =>
-    request({
+  globalThis.__wbInvoke = async (channel, context, ...args) => {
+    const result = await request({
       type: "wb-invoke",
       channel,
       context: context === undefined ? null : context,
       args: await encodeValue(args),
     });
+    // 扩展清单里的 remoteEntry / icon 是 Electron 自定义协议，浏览器无法加载
+    return shouldRewriteExtensionBuddyApiResult(channel)
+      ? rewriteExtensionUrlsInValue(result)
+      : result;
+  };
 
   globalThis.__wbEventBridge = (callback) => {
     globalThis.__wbEventBridgeCallback = callback;
